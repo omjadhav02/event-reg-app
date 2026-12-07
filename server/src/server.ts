@@ -1,6 +1,7 @@
-
 import express from "express";
 import cors from "cors";
+import studentRoutes from "./routes/students.route.js";
+
 import "dotenv/config";
 
 const app = express();
@@ -21,6 +22,8 @@ app.get("/health", (_req, res) => {
     status: "healthy",
   });
 });
+
+app.use("/api/students", studentRoutes);
 
 const PORT = Number(process.env.PORT) || 5000;
 
