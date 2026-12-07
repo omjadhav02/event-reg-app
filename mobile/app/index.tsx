@@ -1,8 +1,9 @@
 
-import { useEffect, useState } from "react";
+import { useMemo, useState } from "react";
 import axios from "axios";
 import {
   ActivityIndicator,
+  Alert,
   FlatList,
   Keyboard,
   Pressable,
@@ -11,11 +12,20 @@ import {
   TextInput,
   View,
 } from "react-native";
-import { useQuery } from "@tanstack/react-query";
+import {
+  useQuery,
+  useMutation,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { router } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 
-import { searchStudents } from "../src/api/students";
+import {
+  getAllStudents,
+  deleteStudent,
+  deleteStudentsBulk,
+} from "../src/api/students";
+
 import type { Student } from "../src/types/student";
 
 function getErrorMessage(error: unknown): string {
@@ -37,66 +47,237 @@ function getErrorMessage(error: unknown): string {
 }
 
 export default function HomeScreen() {
+  const queryClient = useQueryClient();
+
   const [search, setSearch] = useState("");
-  const [debouncedSearch, setDebouncedSearch] = useState("");
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
 
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      setDebouncedSearch(search.trim());
-    }, 350);
-
-    return () => clearTimeout(timer);
-  }, [search]);
-
+  // Fetch all students
   const {
-    data: students = [],
+    data: allStudents = [],
     isLoading,
-    isFetching,
     isError,
     error,
     refetch,
   } = useQuery({
-    queryKey: ["students", debouncedSearch],
-    queryFn: () => searchStudents(debouncedSearch),
-    enabled: debouncedSearch.length > 0,
+    queryKey: ["students"],
+    queryFn: getAllStudents,
     retry: 1,
   });
 
-  const renderStudent = ({ item }: { item: Student }) => (
-    <Pressable
-      style={styles.studentCard}
-      onPress={() => {
-        Keyboard.dismiss();
-        console.log("[NAVIGATION] Opening student:", item.prn);
-        router.push(`/student/${encodeURIComponent(item.prn)}`);
-      }}
-    >
-      <View style={styles.avatar}>
-        <Text style={styles.avatarText}>
-          {item.name.charAt(0).toUpperCase()}
-        </Text>
-      </View>
+  // Local search
+  const students = useMemo(() => {
+    const value = search.trim().toLowerCase();
 
-      <View style={styles.studentInfo}>
-        <Text style={styles.studentName}>{item.name}</Text>
-        <Text style={styles.studentPRN}>PRN: {item.prn}</Text>
-        <Text style={styles.course}>{item.courseName}</Text>
-      </View>
+    if (!value) return allStudents;
 
-      <Text style={styles.arrow}>›</Text>
-    </Pressable>
-  );
+    return allStudents.filter(
+      (student) =>
+        student.name.toLowerCase().includes(value) ||
+        student.prn.toLowerCase().includes(value) ||
+        student.courseName.toLowerCase().includes(value)
+    );
+  }, [allStudents, search]);
+
+  // Delete mutation
+  const deleteMutation = useMutation({
+    mutationFn: async (ids: string[]) => {
+      if (ids.length === 1) {
+        await deleteStudent(ids[0]!);
+        return { deleted: 1 };
+      }
+
+      const response = await deleteStudentsBulk(ids);
+
+      return {
+        deleted: response.summary.deleted,
+      };
+    },
+
+    onSuccess: async (result) => {
+      console.log("[DELETE] Completed:", result);
+
+      setSelectedIds([]);
+      setSelectionMode(false);
+
+      await queryClient.invalidateQueries({
+        queryKey: ["students"],
+      });
+
+      Alert.alert(
+        "Deletion Successful",
+        `${result.deleted} student(s) deleted successfully.`
+      );
+    },
+
+    onError: (error) => {
+      console.error("[DELETE] Failed:", error);
+
+      Alert.alert(
+        "Delete Failed",
+        getErrorMessage(error)
+      );
+    },
+  });
+
+  // Navigation
+  const openImportScreen = () => {
+    Keyboard.dismiss();
+    console.log("[NAVIGATION] Opening import screen");
+    router.push("/import");
+  };
+
+  const openAddStudentScreen = () => {
+    Keyboard.dismiss();
+    console.log("[NAVIGATION] Opening add student screen");
+    router.push("/add-student");
+  };
+
+  // Selection
+  const toggleSelection = (id: string) => {
+    setSelectedIds((current) =>
+      current.includes(id)
+        ? current.filter((item) => item !== id)
+        : [...current, id]
+    );
+  };
+
+  const startSelection = (id?: string) => {
+    setSelectionMode(true);
+
+    if (id) {
+      setSelectedIds([id]);
+    }
+  };
+
+  const cancelSelection = () => {
+    setSelectionMode(false);
+    setSelectedIds([]);
+  };
+
+  const toggleSelectAll = () => {
+    const visibleIds = students.map((student) => student.id);
+
+    const allVisibleSelected =
+      visibleIds.length > 0 &&
+      visibleIds.every((id) => selectedIds.includes(id));
+
+    if (allVisibleSelected) {
+      setSelectedIds((current) =>
+        current.filter((id) => !visibleIds.includes(id))
+      );
+    } else {
+      setSelectedIds((current) =>
+        Array.from(new Set([...current, ...visibleIds]))
+      );
+    }
+  };
+
+  // Delete confirmation
+  const confirmDelete = (ids: string[]) => {
+    if (ids.length === 0 || deleteMutation.isPending) return;
+
+    Alert.alert(
+      ids.length === 1 ? "Delete Student?" : "Delete Students?",
+      ids.length === 1
+        ? "This student will be permanently deleted. This action cannot be undone."
+        : `Are you sure you want to permanently delete ${ids.length} students? This action cannot be undone.`,
+      [
+        {
+          text: "Cancel",
+          style: "cancel",
+        },
+        {
+          text: "Delete",
+          style: "destructive",
+          onPress: () => deleteMutation.mutate(ids),
+        },
+      ]
+    );
+  };
+
+  // Student card
+  const renderStudent = ({ item }: { item: Student }) => {
+    const selected = selectedIds.includes(item.id);
+
+    return (
+      <Pressable
+        style={[
+          styles.studentCard,
+          selected && styles.selectedStudentCard,
+        ]}
+        onPress={() => {
+          if (selectionMode) {
+            toggleSelection(item.id);
+            return;
+          }
+
+          Keyboard.dismiss();
+
+          console.log("[NAVIGATION] Opening student:", item.prn);
+
+          router.push(
+            `/student/${encodeURIComponent(item.prn)}`
+          );
+        }}
+        onLongPress={() => {
+          if (!selectionMode) {
+            console.log("[SELECTION] Selecting student:", item.id);
+            startSelection(item.id);
+          }
+        }}
+        delayLongPress={450}
+      >
+        {selectionMode && (
+          <View
+            style={[
+              styles.selectionCircle,
+              selected && styles.selectionCircleActive,
+            ]}
+          >
+            {selected && (
+              <Text style={styles.selectionCheck}>✓</Text>
+            )}
+          </View>
+        )}
+
+        <View style={styles.avatar}>
+          <Text style={styles.avatarText}>
+            {item.name.charAt(0).toUpperCase()}
+          </Text>
+        </View>
+
+        <View style={styles.studentInfo}>
+          <Text style={styles.studentName}>{item.name}</Text>
+          <Text style={styles.studentPRN}>
+            PRN: {item.prn}
+          </Text>
+          <Text style={styles.course}>
+            {item.courseName}
+          </Text>
+        </View>
+
+        {!selectionMode && (
+          <Text style={styles.arrow}>›</Text>
+        )}
+      </Pressable>
+    );
+  };
 
   return (
     <View style={styles.container}>
       <StatusBar style="dark" />
 
+      {/* Header */}
       <View style={styles.header}>
-        <View>
+        <View style={styles.headerContent}>
           <Text style={styles.eyebrow}>EVENT MANAGEMENT</Text>
+
           <Text style={styles.title}>Students</Text>
+
           <Text style={styles.subtitle}>
-            Find and view student registrations.
+            Manage your student registrations.
           </Text>
         </View>
 
@@ -105,12 +286,58 @@ export default function HomeScreen() {
         </View>
       </View>
 
+      {/* Add Student */}
+      <Pressable
+        style={({ pressed }) => [
+          styles.actionButton,
+          pressed && styles.actionButtonPressed,
+        ]}
+        onPress={openAddStudentScreen}
+      >
+        <View style={styles.actionIcon}>
+          <Text style={styles.actionIconText}>+</Text>
+        </View>
+
+        <View style={styles.actionContent}>
+          <Text style={styles.importTitle}>Add Student</Text>
+          <Text style={styles.importSubtitle}>
+            Register a student manually
+          </Text>
+        </View>
+
+        <Text style={styles.importArrow}>›</Text>
+      </Pressable>
+
+      {/* Import Students */}
+      <Pressable
+        style={({ pressed }) => [
+          styles.actionButton,
+          styles.importActionButton,
+          pressed && styles.actionButtonPressed,
+        ]}
+        onPress={openImportScreen}
+      >
+        <View style={styles.actionIcon}>
+          <Text style={styles.importIcon}>↑</Text>
+        </View>
+
+        <View style={styles.actionContent}>
+          <Text style={styles.importTitle}>Import Students</Text>
+          <Text style={styles.importSubtitle}>
+            Upload CSV or Excel spreadsheet
+          </Text>
+        </View>
+
+        <Text style={styles.importArrow}>›</Text>
+      </Pressable>
+
+      {/* Search */}
       <View style={styles.searchContainer}>
         <Text style={styles.searchIcon}>⌕</Text>
 
         <TextInput
           style={styles.searchInput}
-          placeholder="Search name or PRN..."
+          placeholder="Search name, PRN or course..."
           placeholderTextColor="#929AA5"
           value={search}
           onChangeText={setSearch}
@@ -119,48 +346,49 @@ export default function HomeScreen() {
           returnKeyType="search"
           clearButtonMode="while-editing"
         />
+      </View>
 
-        {search.length > 0 && (
+      {/* Section Header */}
+      <View style={styles.sectionHeader}>
+        <View>
+          <Text style={styles.sectionTitle}>
+            ALL STUDENTS
+          </Text>
+
+          <Text style={styles.totalCount}>
+            {students.length} of {allStudents.length} students
+          </Text>
+        </View>
+
+        {!selectionMode ? (
           <Pressable
-            onPress={() => {
-              setSearch("");
-              setDebouncedSearch("");
-              Keyboard.dismiss();
-            }}
-            hitSlop={10}
+            style={styles.selectButton}
+            onPress={() => startSelection()}
+            disabled={students.length === 0}
           >
-            <Text style={styles.clearButton}>×</Text>
+            <Text style={styles.selectButtonText}>Select</Text>
+          </Pressable>
+        ) : (
+          <Pressable
+            onPress={cancelSelection}
+            style={styles.cancelSelectButton}
+          >
+            <Text style={styles.cancelSelectText}>Cancel</Text>
           </Pressable>
         )}
       </View>
 
-      <View style={styles.sectionHeader}>
-        <Text style={styles.sectionTitle}>
-          {debouncedSearch ? "SEARCH RESULTS" : "GETTING STARTED"}
-        </Text>
-
-        {debouncedSearch.length > 0 && !isError && (
-          <Text style={styles.resultCount}>
-            {students.length} found
-          </Text>
-        )}
-      </View>
-
-      {!debouncedSearch ? (
-        <View style={styles.emptyContainer}>
-          <View style={styles.emptyIcon}>
-            <Text style={styles.emptyIconText}>⌕</Text>
-          </View>
-
-          <Text style={styles.emptyTitle}>Find a student</Text>
-          <Text style={styles.emptyDescription}>
-            Enter a student's name or PRN to search the registration database.
-          </Text>
-        </View>
-      ) : isLoading || isFetching ? (
+      {/* Loading */}
+      {isLoading ? (
         <View style={styles.centerContainer}>
-          <ActivityIndicator size="large" color="#256B57" />
-          <Text style={styles.loadingText}>Searching students...</Text>
+          <ActivityIndicator
+            size="large"
+            color="#256B57"
+          />
+
+          <Text style={styles.loadingText}>
+            Loading students...
+          </Text>
         </View>
       ) : isError ? (
         <View style={styles.emptyContainer}>
@@ -168,7 +396,9 @@ export default function HomeScreen() {
             <Text style={styles.errorIconText}>!</Text>
           </View>
 
-          <Text style={styles.emptyTitle}>Search failed</Text>
+          <Text style={styles.emptyTitle}>
+            Unable to load students
+          </Text>
 
           <Text style={styles.emptyDescription}>
             {getErrorMessage(error)}
@@ -176,19 +406,25 @@ export default function HomeScreen() {
 
           <Pressable
             style={styles.retryButton}
-            onPress={() => {
-              console.log("[RETRY] Retrying student search:", debouncedSearch);
-              refetch();
-            }}
+            onPress={() => refetch()}
           >
             <Text style={styles.retryText}>Try again</Text>
           </Pressable>
         </View>
       ) : students.length === 0 ? (
         <View style={styles.emptyContainer}>
-          <Text style={styles.emptyTitle}>No students found</Text>
+          <View style={styles.emptyIcon}>
+            <Text style={styles.emptyIconText}>⌕</Text>
+          </View>
+
+          <Text style={styles.emptyTitle}>
+            {search ? "No students found" : "No students yet"}
+          </Text>
+
           <Text style={styles.emptyDescription}>
-            Try searching with another name or PRN.
+            {search
+              ? "Try searching with another name, PRN or course."
+              : "Add a student manually or import a spreadsheet to get started."}
           </Text>
         </View>
       ) : (
@@ -199,7 +435,52 @@ export default function HomeScreen() {
           contentContainerStyle={styles.listContent}
           keyboardShouldPersistTaps="handled"
           showsVerticalScrollIndicator={false}
+          extraData={{ selectionMode, selectedIds }}
         />
+      )}
+
+      {/* Bulk Delete Bar */}
+      {selectionMode && !isLoading && !isError && (
+        <View style={styles.deleteBar}>
+          <View style={styles.deleteBarInfo}>
+            <Text style={styles.selectedCount}>
+              {selectedIds.length} selected
+            </Text>
+
+            <Pressable onPress={toggleSelectAll}>
+              <Text style={styles.selectAllText}>
+                {students.length > 0 &&
+                students.every((student) =>
+                  selectedIds.includes(student.id)
+                )
+                  ? "Deselect all"
+                  : "Select all"}
+              </Text>
+            </Pressable>
+          </View>
+
+          <Pressable
+            style={[
+              styles.deleteButton,
+              (selectedIds.length === 0 ||
+                deleteMutation.isPending) &&
+                styles.deleteButtonDisabled,
+            ]}
+            disabled={
+              selectedIds.length === 0 ||
+              deleteMutation.isPending
+            }
+            onPress={() => confirmDelete(selectedIds)}
+          >
+            {deleteMutation.isPending ? (
+              <ActivityIndicator color="#FFFFFF" />
+            ) : (
+              <Text style={styles.deleteButtonText}>
+                Delete ({selectedIds.length})
+              </Text>
+            )}
+          </Pressable>
+        </View>
       )}
     </View>
   );
@@ -212,11 +493,17 @@ const styles = StyleSheet.create({
     paddingHorizontal: 22,
     paddingTop: 65,
   },
+
+  // Header
   header: {
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
-    marginBottom: 28,
+    marginBottom: 22,
+  },
+  headerContent: {
+    flex: 1,
+    paddingRight: 12,
   },
   eyebrow: {
     fontSize: 11,
@@ -248,6 +535,70 @@ const styles = StyleSheet.create({
     fontWeight: "800",
     color: "#256B57",
   },
+
+  // Action Buttons
+  actionButton: {
+    width: "100%",
+    minHeight: 72,
+    backgroundColor: "#FFFFFF",
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: "#E1EAE5",
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: 15,
+    paddingVertical: 11,
+    marginBottom: 11,
+  },
+  actionButtonPressed: {
+    backgroundColor: "#F0F6F3",
+    opacity: 0.9,
+  },
+  importActionButton: {
+    marginBottom: 18,
+  },
+  actionIcon: {
+    width: 44,
+    height: 44,
+    borderRadius: 13,
+    backgroundColor: "#E7F1EC",
+    alignItems: "center",
+    justifyContent: "center",
+    marginRight: 13,
+  },
+  actionIconText: {
+    fontSize: 28,
+    fontWeight: "500",
+    color: "#256B57",
+  },
+  actionContent: {
+    flex: 1,
+    justifyContent: "center",
+  },
+  importIcon: {
+    fontSize: 27,
+    lineHeight: 32,
+    fontWeight: "600",
+    color: "#256B57",
+  },
+  importTitle: {
+    fontSize: 14,
+    fontWeight: "700",
+    color: "#17221F",
+  },
+  importSubtitle: {
+    fontSize: 11,
+    color: "#858F8A",
+    marginTop: 5,
+  },
+  importArrow: {
+    fontSize: 24,
+    color: "#256B57",
+    lineHeight: 27,
+    marginTop: -2,
+  },
+
+  // Search
   searchContainer: {
     height: 56,
     backgroundColor: "#FFFFFF",
@@ -257,7 +608,7 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     paddingHorizontal: 16,
-    marginBottom: 30,
+    marginBottom: 22,
   },
   searchIcon: {
     fontSize: 27,
@@ -269,11 +620,8 @@ const styles = StyleSheet.create({
     fontSize: 15,
     color: "#17221F",
   },
-  clearButton: {
-    fontSize: 25,
-    color: "#89938F",
-    paddingLeft: 10,
-  },
+
+  // Section Header
   sectionHeader: {
     flexDirection: "row",
     justifyContent: "space-between",
@@ -286,10 +634,13 @@ const styles = StyleSheet.create({
     letterSpacing: 1.2,
     color: "#89938F",
   },
-  resultCount: {
-    fontSize: 12,
-    color: "#78827E",
+  totalCount: {
+    fontSize: 11,
+    color: "#929C97",
+    marginTop: 4,
   },
+
+  // Student Cards
   studentCard: {
     backgroundColor: "#FFFFFF",
     borderRadius: 14,
@@ -299,6 +650,29 @@ const styles = StyleSheet.create({
     marginBottom: 12,
     borderWidth: 1,
     borderColor: "#ECEFED",
+  },
+  selectedStudentCard: {
+    borderColor: "#256B57",
+    backgroundColor: "#F0F7F3",
+  },
+  selectionCircle: {
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    borderWidth: 1.5,
+    borderColor: "#B7C4BD",
+    alignItems: "center",
+    justifyContent: "center",
+    marginRight: 12,
+  },
+  selectionCircleActive: {
+    backgroundColor: "#256B57",
+    borderColor: "#256B57",
+  },
+  selectionCheck: {
+    color: "#FFFFFF",
+    fontSize: 13,
+    fontWeight: "700",
   },
   avatar: {
     width: 46,
@@ -337,6 +711,8 @@ const styles = StyleSheet.create({
     color: "#A1AAA5",
     marginLeft: 8,
   },
+
+  // Empty States
   emptyContainer: {
     flex: 1,
     alignItems: "center",
@@ -383,6 +759,8 @@ const styles = StyleSheet.create({
     color: "#858F8A",
     textAlign: "center",
   },
+
+  // Loading
   centerContainer: {
     flex: 1,
     alignItems: "center",
@@ -394,6 +772,8 @@ const styles = StyleSheet.create({
     color: "#78827E",
     marginTop: 14,
   },
+
+  // Retry
   retryButton: {
     backgroundColor: "#256B57",
     paddingHorizontal: 24,
@@ -406,6 +786,73 @@ const styles = StyleSheet.create({
     fontWeight: "600",
     fontSize: 13,
   },
+
+  // Selection
+  selectButton: {
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+    borderRadius: 9,
+    backgroundColor: "#E7F1EC",
+  },
+  selectButtonText: {
+    color: "#256B57",
+    fontSize: 12,
+    fontWeight: "700",
+  },
+  cancelSelectButton: {
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+  },
+  cancelSelectText: {
+    color: "#78827E",
+    fontSize: 12,
+    fontWeight: "600",
+  },
+
+  // Delete Bar
+  deleteBar: {
+    backgroundColor: "#FFFFFF",
+    borderTopWidth: 1,
+    borderTopColor: "#E5EAE7",
+    paddingHorizontal: 15,
+    paddingVertical: 13,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginHorizontal: -22,
+  },
+  deleteBarInfo: {
+    flex: 1,
+  },
+  selectedCount: {
+    color: "#17221F",
+    fontSize: 14,
+    fontWeight: "700",
+  },
+  selectAllText: {
+    color: "#256B57",
+    fontSize: 11,
+    fontWeight: "600",
+    marginTop: 4,
+  },
+  deleteButton: {
+    backgroundColor: "#D65C62",
+    paddingHorizontal: 20,
+    minWidth: 115,
+    height: 43,
+    borderRadius: 11,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  deleteButtonDisabled: {
+    opacity: 0.45,
+  },
+  deleteButtonText: {
+    color: "#FFFFFF",
+    fontSize: 13,
+    fontWeight: "700",
+  },
+
   listContent: {
     paddingBottom: 30,
   },
